@@ -4,33 +4,70 @@ use anyhow::anyhow;
 use hyper::{Request, Response, body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::select;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let server = tokio::spawn(http_server());
+    // Spawn a task to handle Control-C and produce a cancellation token.
+    let token = CancellationToken::new();
+    tokio::spawn({
+        let token = token.clone();
+        async move {
+            // cancels the token when the guard is dropped
+            let _guard = token.drop_guard();
+
+            // wait until ctrl_c is received
+            _ = tokio::signal::ctrl_c().await.expect("could not register signal handler");
+
+            println!("received ctrl_c");
+
+            // drop the token guard...
+        }
+    });
+
+    let server = tokio::spawn(http_server(token));
 
     server.await??;
 
     Ok(())
 }
 
-async fn http_server() -> anyhow::Result<()> {
+async fn http_server(token: CancellationToken) -> anyhow::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:8080").await?;
 
-    loop {
-        let (stream, _addr) = listener.accept().await?;
-        tokio::spawn(conn_handler(stream));
+    let tracker = TaskTracker::new();
+
+    while let Some(res) = token.run_until_cancelled(listener.accept()).await {
+        let (stream, _addr) = res?;
+        tracker.spawn(conn_handler(stream, token.child_token()));
     }
+
+    tracker.close();
+    tracker.wait().await;
+
+    Ok(())
 }
 
-async fn conn_handler(stream: TcpStream) -> anyhow::Result<()> {
+async fn conn_handler(stream: TcpStream, token: CancellationToken) -> anyhow::Result<()> {
     let builder = hyper_util::server::conn::auto::Builder::new(TaskExecutor {});
-    let conn = pin!(builder.serve_connection(
+    let mut conn = pin!(builder.serve_connection(
         TokioIo::new(stream),
         service_fn(|req| async { req_handler(req).await }),
     ));
 
-    conn.await.map_err(|e| anyhow!(e))
+    select! {
+        _ = token.cancelled() => {
+            // Need to finish handling this connection.
+            println!("preparing to shutdown connection");
+            conn.as_mut().graceful_shutdown();
+            conn.await.map_err(|e| anyhow!(e))
+        }
+        res = &mut conn => {
+            res.map_err(|e| anyhow!(e))
+        }
+    }
 }
 
 async fn req_handler(req: Request<Incoming>) -> anyhow::Result<Response<String>> {
