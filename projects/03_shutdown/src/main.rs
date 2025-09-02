@@ -57,15 +57,11 @@ async fn conn_handler(stream: TcpStream, token: CancellationToken) -> anyhow::Re
         service_fn(|req| async { req_handler(req).await }),
     ));
 
-    select! {
-        _ = token.cancelled() => {
-            // Need to finish handling this connection.
-            println!("preparing to shutdown connection");
+    match token.run_until_cancelled(conn.as_mut()).await {
+        Some(res) => res.map_err(|e| anyhow!(e)),
+        None => {
             conn.as_mut().graceful_shutdown();
             conn.await.map_err(|e| anyhow!(e))
-        }
-        res = &mut conn => {
-            res.map_err(|e| anyhow!(e))
         }
     }
 }
